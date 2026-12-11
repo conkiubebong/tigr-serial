@@ -1,0 +1,10 @@
+{
+  "name": "tigr-serial",
+  "description": "Serial ports: listing, open, read, write, timeouts, baud and framing on Windows and Linux. Port of go.bug.st/serial.",
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "serial"
+  ],
+  "verified_targets": []
+}

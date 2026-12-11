@@ -11,9 +11,7 @@
     }
   },
   "imports": [
-    "serial",
-    "serial_windows",
-    "serial_linux"
+    "serial"
   ],
   "verified_targets": [
     "windows-x64",

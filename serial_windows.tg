@@ -1,0 +1,546 @@
+# tigr-serial / serial_windows.tg
+#
+# Windows adapter: open a COM port, configure it, read and write, list ports. Port of
+# go.bug.st/serial v1.8.0 `serial_windows.go` and `enumerator/usb_windows.go` (BSD-3-Clause, see
+# LICENSE-UPSTREAM). The bytes of DCB and COMMTIMEOUTS come from `serial.tg` (tested against
+# the Go code); this file calls the Win32 API with them.
+#
+# Differences from the Go package: the handle is synchronous (Go uses overlapped I/O to read and
+# write from several goroutines; a Tigr program has one thread), so `read` blocks inside
+# ReadFile for as long as the COMMTIMEOUTS say; the Windows USB hub probing for manufacturer
+# and configuration strings (an opt-in of the Go enumerator) is not ported.
+#
+# Errors: functions return a `SerialRead` / error code from serial.tg plus the Win32 text
+# `... (os error N)`; opening maps ERROR_ACCESS_DENIED to SERIAL_E_BUSY and ERROR_FILE_NOT_FOUND
+# to SERIAL_E_NOT_FOUND like Go.
+
+import mem
+from serial import *
+
+INVALID_HANDLE: int = -1
+
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(name: list[u16], access: u32, share: u32, security: int, disposition: u32, flags: u32, template: int) -> int:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(handle: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def ReadFile(handle: int, buffer: list[u8], count: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(handle: int, buffer: list[u8], count: u32, done: list[u32], overlapped: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def FlushFileBuffers(handle: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetLastError() -> u32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCommState(handle: int, dcb: list[u8]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def SetCommState(handle: int, dcb: list[u8]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def SetCommTimeouts(handle: int, timeouts: list[u8]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def PurgeComm(handle: int, flags: u32) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetCommModemStatus(handle: int, status: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def SetCommBreak(handle: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def ClearCommBreak(handle: int) -> i32:
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def Sleep(ms: u32) -> None:
+    pass
+
+
+@extern("C", dll="advapi32.dll")
+def RegOpenKeyExW(key: int, sub: list[u16], options: u32, sam: u32, result: list[int]) -> i32:
+    pass
+
+
+@extern("C", dll="advapi32.dll")
+def RegEnumValueW(key: int, index: u32, name: list[u16], name_len: list[u32], reserved: int, kind: list[u32], data: list[u16], data_len: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="advapi32.dll")
+def RegQueryValueExW(key: int, name: list[u16], reserved: int, kind: int, data: list[u16], data_len: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="advapi32.dll")
+def RegCloseKey(key: int) -> i32:
+    pass
+
+
+@extern("C", dll="setupapi.dll")
+def SetupDiClassGuidsFromNameW(name: list[u16], guids: list[u8], size: u32, required: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="setupapi.dll")
+def SetupDiGetClassDevsW(class_guid: list[u8], enumerator: int, parent: int, flags: u32) -> int:
+    pass
+
+
+@extern("C", dll="setupapi.dll")
+def SetupDiEnumDeviceInfo(set: int, index: u32, info: list[u8]) -> i32:
+    pass
+
+
+@extern("C", dll="setupapi.dll")
+def SetupDiOpenDevRegKey(set: int, info: list[u8], scope: u32, profile: u32, key_type: u32, sam: u32) -> int:
+    pass
+
+
+@extern("C", dll="setupapi.dll")
+def SetupDiGetDeviceInstanceIdW(set: int, info: list[u8], buffer: list[u16], size: u32, required: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="setupapi.dll")
+def SetupDiGetDeviceRegistryPropertyW(set: int, info: list[u8], prop: u32, reg_type: int, buffer: list[u16], size: u32, required: list[u32]) -> i32:
+    pass
+
+
+@extern("C", dll="setupapi.dll")
+def SetupDiDestroyDeviceInfoList(set: int) -> i32:
+    pass
+
+
+@extern("C", dll="cfgmgr32.dll")
+def CM_Get_Parent(parent: list[u32], dev: u32, flags: u32) -> u32:
+    pass
+
+
+@extern("C", dll="cfgmgr32.dll")
+def CM_Get_Device_IDW(dev: u32, buffer: list[u16], size: u32, flags: u32) -> u32:
+    pass
+
+
+@extern("C", dll="cfgmgr32.dll")
+def CM_Get_DevNode_Status(status: list[u32], problem: list[u32], dev: u32, flags: u32) -> u32:
+    pass
+
+
+def win_error_text(what: str) -> str:
+    """`what (os error N)` with the current Win32 error number."""
+    return what + " (os error " + str(int(GetLastError())) + ")"
+
+
+class WinSerial:
+    """An open (or failed) COM port. `error` is SERIAL_E_NONE when open; else the code and `cause`."""
+    handle: int
+    has_timeout: bool
+    error: int
+    cause: str
+
+    def __init__(self) -> None:
+        self.handle = 0
+        self.has_timeout = False
+        self.error = SERIAL_E_NONE
+        self.cause = ""
+
+    def is_open(self) -> bool:
+        """True while the handle is valid."""
+        return self.handle != 0 and self.handle != INVALID_HANDLE
+
+    def close(self) -> int:
+        """Close the port (twice is fine). Returns SERIAL_E_NONE."""
+        if self.is_open():
+            CloseHandle(self.handle)
+        self.handle = 0
+        return SERIAL_E_NONE
+
+    def fail(self, code: int, what: str) -> int:
+        """Close and record a failure."""
+        self.close()
+        self.error = code
+        self.cause = what
+        return code
+
+    def get_dcb(self) -> list[u8]:
+        """The current DCB bytes (28), or an empty list when GetCommState fails."""
+        d: list[u8] = bytearray(DCB_SIZE)
+        d.write_u32_le(0, DCB_SIZE)
+        if GetCommState(self.handle, d) == i32(0):
+            return []
+        return d
+
+    def put_dcb(self, bytes: list[int]) -> bool:
+        """SetCommState with these 28 bytes."""
+        d: list[u8] = []
+        for b in bytes:
+            d.append(u8(b))
+        return SetCommState(self.handle, d) != i32(0)
+
+    def set_mode(self, mode: SerialMode) -> int:
+        """Change baud rate, data bits, parity and stop bits (`SetMode`). On failure the port is
+        closed and SERIAL_E_INVALID_PORT returned, as in Go."""
+        cur: list[u8] = self.get_dcb()
+        if len(cur) == 0:
+            return self.fail(SERIAL_E_INVALID_PORT, win_error_text("GetCommState"))
+        dcb: list[int] = []
+        for b in cur:
+            dcb.append(int(b))
+        serial_dcb_set_mode(dcb, mode)
+        if not self.put_dcb(dcb):
+            return self.fail(SERIAL_E_INVALID_PORT, win_error_text("SetCommState"))
+        return SERIAL_E_NONE
+
+    def set_dtr(self, on: bool) -> int:
+        """Data terminal ready line. Returns SERIAL_E_NONE or SERIAL_E_OTHER."""
+        cur: list[u8] = self.get_dcb()
+        if len(cur) == 0:
+            self.cause = win_error_text("GetCommState")
+            return SERIAL_E_OTHER
+        dcb: list[int] = []
+        for b in cur:
+            dcb.append(int(b))
+        serial_dcb_set_dtr(dcb, on)
+        if not self.put_dcb(dcb):
+            self.cause = win_error_text("SetCommState")
+            return SERIAL_E_OTHER
+        return SERIAL_E_NONE
+
+    def set_rts(self, on: bool) -> int:
+        """Request to send line."""
+        cur: list[u8] = self.get_dcb()
+        if len(cur) == 0:
+            self.cause = win_error_text("GetCommState")
+            return SERIAL_E_OTHER
+        dcb: list[int] = []
+        for b in cur:
+            dcb.append(int(b))
+        serial_dcb_set_rts(dcb, on)
+        if not self.put_dcb(dcb):
+            self.cause = win_error_text("SetCommState")
+            return SERIAL_E_OTHER
+        return SERIAL_E_NONE
+
+    def set_read_timeout(self, timeout_ms: int) -> int:
+        """Read timeout in ms: SERIAL_NO_TIMEOUT waits for a byte; 0 returns what is there."""
+        t: SerialTimeouts = serial_comm_timeouts(timeout_ms)
+        if t.error != SERIAL_E_NONE:
+            return t.error
+        b: list[u8] = []
+        for x in t.bytes:
+            b.append(u8(x))
+        if SetCommTimeouts(self.handle, b) == i32(0):
+            self.cause = win_error_text("SetCommTimeouts")
+            return SERIAL_E_INVALID_TIMEOUT
+        self.has_timeout = timeout_ms != SERIAL_NO_TIMEOUT
+        return SERIAL_E_NONE
+
+    def read(self, max_len: int) -> SerialRead:
+        """Read at most `max_len` bytes. With no timeout this waits until a byte arrives; with a
+        timeout an empty result (n 0, no error) means it passed."""
+        r: SerialRead = SerialRead()
+        if not self.is_open():
+            r.error = SERIAL_E_CLOSED
+            return r
+        buf: list[u8] = bytearray(max_len)
+        done: list[u32] = [u32(0)]
+        while True:
+            if ReadFile(self.handle, buf, u32(max_len), done, 0) == i32(0):
+                r.error = SERIAL_E_OTHER
+                r.cause = win_error_text("read")
+                return r
+            n: int = int(done[0])
+            if n > 0:
+                for i in range(n):
+                    r.data.append(int(buf[i]))
+                r.n = n
+                return r
+            if self.has_timeout:
+                return r
+
+    def write(self, data: list[int]) -> SerialRead:
+        """Write bytes; `n` is the count written (all of them unless an error is reported)."""
+        r: SerialRead = SerialRead()
+        if not self.is_open():
+            r.error = SERIAL_E_CLOSED
+            return r
+        buf: list[u8] = []
+        for b in data:
+            buf.append(u8(b))
+        done: list[u32] = [u32(0)]
+        if WriteFile(self.handle, buf, u32(len(buf)), done, 0) == i32(0):
+            r.error = SERIAL_E_OTHER
+            r.cause = win_error_text("write")
+        r.n = int(done[0])
+        return r
+
+    def drain(self) -> int:
+        """Wait until everything written has been sent (`FlushFileBuffers`)."""
+        if FlushFileBuffers(self.handle) == i32(0):
+            self.cause = win_error_text("FlushFileBuffers")
+            return SERIAL_E_OTHER
+        return SERIAL_E_NONE
+
+    def reset_input(self) -> int:
+        """Drop unread input (`PURGE_RXCLEAR | PURGE_RXABORT`)."""
+        if PurgeComm(self.handle, u32(0x8 | 0x2)) == i32(0):
+            self.cause = win_error_text("PurgeComm")
+            return SERIAL_E_OTHER
+        return SERIAL_E_NONE
+
+    def reset_output(self) -> int:
+        """Drop unsent output (`PURGE_TXCLEAR | PURGE_TXABORT`)."""
+        if PurgeComm(self.handle, u32(0x4 | 0x1)) == i32(0):
+            self.cause = win_error_text("PurgeComm")
+            return SERIAL_E_OTHER
+        return SERIAL_E_NONE
+
+    def modem_status(self) -> SerialModemBits:
+        """CTS, DSR, RI and DCD lines (all False on failure, `cause` set)."""
+        st: list[u32] = [u32(0)]
+        if GetCommModemStatus(self.handle, st) == i32(0):
+            self.cause = win_error_text("GetCommModemStatus")
+            return SerialModemBits(False, False, False, False)
+        v: int = int(st[0])
+        return SerialModemBits((v & 0x10) != 0, (v & 0x20) != 0, (v & 0x40) != 0, (v & 0x80) != 0)
+
+    def send_break(self, ms: int) -> int:
+        """Hold the break condition for `ms` milliseconds."""
+        if SetCommBreak(self.handle) == i32(0):
+            self.cause = win_error_text("SetCommBreak")
+            return SERIAL_E_OTHER
+        Sleep(u32(ms))
+        if ClearCommBreak(self.handle) == i32(0):
+            self.cause = win_error_text("ClearCommBreak")
+            return SERIAL_E_OTHER
+        return SERIAL_E_NONE
+
+
+def win_open(name: str, mode: SerialMode) -> WinSerial:
+    """Open `COMn` (or a full device path) with the mode (`nativeOpen`): exclusive access, no flow
+    control, DTR/RTS as the mode says, no read timeout. Check `error` of the result."""
+    p: WinSerial = WinSerial()
+    path: str = name
+    if not name.startswith("\\\\.\\"):
+        path = "\\\\.\\" + name
+    wide: list[u16] = path.encode_utf16z()
+    h: int = CreateFileW(wide, u32(0xC0000000), u32(0), 0, u32(3), u32(0x80), 0)
+    if h == INVALID_HANDLE:
+        code: int = int(GetLastError())
+        if code == 5:
+            p.error = SERIAL_E_BUSY
+        elif code == 2:
+            p.error = SERIAL_E_NOT_FOUND
+        else:
+            p.error = SERIAL_E_OTHER
+        p.cause = "CreateFile " + name + " (os error " + str(code) + ")"
+        return p
+    p.handle = h
+    cur: list[u8] = p.get_dcb()
+    if len(cur) == 0:
+        p.fail(SERIAL_E_INVALID_PORT, win_error_text("GetCommState"))
+        return p
+    dcb: list[int] = []
+    for b in cur:
+        dcb.append(int(b))
+    serial_dcb_open_params(dcb, mode)
+    if not p.put_dcb(dcb):
+        p.fail(SERIAL_E_INVALID_PORT, win_error_text("SetCommState"))
+        return p
+    if p.set_read_timeout(SERIAL_NO_TIMEOUT) != SERIAL_E_NONE:
+        p.fail(SERIAL_E_INVALID_PORT, "SetCommTimeouts")
+        return p
+    return p
+
+
+# ---- port lists ------------------------------------------------------------------------------
+
+def win_ports_list() -> list[str]:
+    """Names of the ports in the registry key HARDWARE\\DEVICEMAP\\SERIALCOMM (the ports the
+    serial drivers have created), in registry order. A machine without serial ports has no key and
+    gives an empty list."""
+    out: list[str] = []
+    key: list[int] = [0]
+    sub: list[u16] = "HARDWARE\\DEVICEMAP\\SERIALCOMM\\".encode_utf16z()
+    rc: int = int(RegOpenKeyExW(0x80000002, sub, u32(0), u32(0x20019), key))
+    if rc != 0:
+        return out
+    i: int = 0
+    while True:
+        name: list[u16] = []
+        name.resize(256)
+        nlen: list[u32] = [u32(256)]
+        data: list[u16] = []
+        data.resize(256)
+        dlen: list[u32] = [u32(512)]
+        kind: list[u32] = [u32(0)]
+        r: int = int(RegEnumValueW(key[0], u32(i), name, nlen, 0, kind, data, dlen))
+        if r != 0:
+            break
+        i += 1
+        if int(kind[0]) == 1 and int(dlen[0]) > 2:
+            v: str = data.decode_utf16()
+            if v != "":
+                out.append(v)
+    RegCloseKey(key[0])
+    return out
+
+
+def win_info_buffer() -> list[u8]:
+    """A zeroed SP_DEVINFO_DATA (32 bytes on x64) with `cbSize` set."""
+    info: list[u8] = bytearray(32)
+    info.write_u32_le(0, 32)
+    return info
+
+
+def win_registry_text(set: int, info: list[u8], prop: int, units: int) -> str:
+    """A UTF-16 device registry property as text, "" when missing."""
+    buf: list[u16] = []
+    buf.resize(units)
+    need: list[u32] = [u32(0)]
+    if SetupDiGetDeviceRegistryPropertyW(set, info, u32(prop), 0, buf, u32(units * 2), need) == i32(0):
+        return ""
+    return buf.decode_utf16()
+
+
+def win_port_name_of(set: int, info: list[u8]) -> str:
+    """The `PortName` value of the device registry key, "" when it cannot be read."""
+    h: int = SetupDiOpenDevRegKey(set, info, u32(1), u32(0), u32(1), u32(0x20019))
+    if h == INVALID_HANDLE or h == 0:
+        return ""
+    name: list[u16] = []
+    name.resize(1024)
+    n: list[u32] = [u32(2048)]
+    key: list[u16] = "PortName".encode_utf16z()
+    rc: int = int(RegQueryValueExW(h, key, 0, 0, name, n))
+    RegCloseKey(h)
+    if rc != 0:
+        return ""
+    return name.decode_utf16()
+
+
+def win_instance_id(set: int, info: list[u8]) -> str:
+    """The device instance id of a device (`USB\\VID_...`), "" on failure."""
+    buf: list[u16] = []
+    buf.resize(1024)
+    need: list[u32] = [u32(0)]
+    if SetupDiGetDeviceInstanceIdW(set, info, buf, u32(1024), need) == i32(0):
+        return ""
+    return buf.decode_utf16()
+
+
+def win_parent_id(devinst: int) -> str:
+    """The device id of the parent device node, "" when there is none."""
+    parent: list[u32] = [u32(0)]
+    if CM_Get_Parent(parent, u32(devinst), u32(0)) != u32(0):
+        return ""
+    buf: list[u16] = []
+    buf.resize(1024)
+    if CM_Get_Device_IDW(parent[0], buf, u32(1024), u32(0)) != u32(0):
+        return ""
+    return buf.decode_utf16()
+
+
+def win_detailed_ports() -> list[SerialPortDetails]:
+    """Details of the present COM ports (`GetDetailedPortsList` without USB probing): the name from
+    the device key, USB VID/PID/serial number from the instance id (on composite devices the serial
+    number of the parent when its VID and PID agree), and the friendly name as `product`."""
+    out: list[SerialPortDetails] = []
+    guids: list[u8] = bytearray(16 * 8)
+    need: list[u32] = [u32(0)]
+    cls: list[u16] = "Ports".encode_utf16z()
+    if SetupDiClassGuidsFromNameW(cls, guids, u32(8), need) == i32(0):
+        return out
+    count: int = int(need[0])
+    if count > 8:
+        count = 8
+    for g in range(count):
+        guid: list[u8] = bytearray(16)
+        for k in range(16):
+            guid[k] = guids[g * 16 + k]
+        set: int = SetupDiGetClassDevsW(guid, 0, 0, u32(2))
+        if set == INVALID_HANDLE or set == 0:
+            continue
+        i: int = 0
+        while True:
+            info: list[u8] = win_info_buffer()
+            if SetupDiEnumDeviceInfo(set, u32(i), info) == i32(0):
+                break
+            i += 1
+            port: str = win_port_name_of(set, info)
+            if len(port) < 3 or port[0:3] != "COM":
+                continue
+            d: SerialPortDetails = SerialPortDetails()
+            d.name = port
+            serial_parse_device_id(win_instance_id(set, info), d)
+            if d.is_usb and d.serial_number == "":
+                pd: SerialPortDetails = SerialPortDetails()
+                serial_parse_device_id(win_parent_id(info.read_u32_le(20)), pd)
+                if d.vid == pd.vid and d.pid == pd.pid:
+                    d.serial_number = pd.serial_number
+            d.product = win_registry_text(set, info, 12, 512)
+            out.append(d)
+        SetupDiDestroyDeviceInfoList(set)
+    return out
+
+
+def win_ch340_needs_driver() -> bool:
+    """True when a CH340/CH341A/CH340K/CH330 USB serial chip is present but Windows reports a
+    driver problem for it (missing or broken driver, `DN_HAS_PROBLEM`): useful to suggest the
+    vendor driver installer."""
+    empty: list[u8] = bytearray(16)
+    set: int = SetupDiGetClassDevsW(empty, 0, 0, u32(2 | 4))
+    if set == INVALID_HANDLE or set == 0:
+        return False
+    found: bool = False
+    i: int = 0
+    while True:
+        info: list[u8] = win_info_buffer()
+        if SetupDiEnumDeviceInfo(set, u32(i), info) == i32(0):
+            break
+        i += 1
+        ids: str = win_registry_text(set, info, 1, 1024).upper()
+        if ids == "" or not serial_hardware_ids_ch340(ids):
+            continue
+        status: list[u32] = [u32(0)]
+        problem: list[u32] = [u32(0)]
+        if CM_Get_DevNode_Status(status, problem, u32(info.read_u32_le(20)), u32(0)) == u32(0):
+            if (int(status[0]) & 0x400) != 0:
+                found = True
+                break
+    SetupDiDestroyDeviceInfoList(set)
+    return found

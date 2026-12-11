@@ -1,0 +1,78 @@
+# tigr-serial tests: a counter and hex helpers.
+
+import sys
+
+
+class Check:
+    """Counts passed and failed checks; the first failures are printed."""
+    name: str
+    passed: int
+    failed: int
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.passed = 0
+        self.failed = 0
+
+    def eq(self, label: str, got: str, want: str) -> None:
+        """Compare two strings."""
+        if got == want:
+            self.passed += 1
+            return
+        self.failed += 1
+        if self.failed <= 12:
+            print("FAIL " + self.name + " " + label)
+            print("  got : " + got)
+            print("  want: " + want)
+
+    def ok(self, label: str, cond: bool) -> None:
+        """Require a condition."""
+        if cond:
+            self.passed += 1
+            return
+        self.failed += 1
+        if self.failed <= 12:
+            print("FAIL " + self.name + " " + label)
+
+    def done(self) -> int:
+        """Print the totals and return the exit status."""
+        print(self.name + ": " + str(self.passed) + " passed, " + str(self.failed) + " failed")
+        if self.failed > 0 or self.passed == 0:
+            return 1
+        return 0
+
+
+def golden_dir() -> str:
+    """The folder with the golden files: the first program argument, `tests` by default."""
+    if len(sys.argv) < 2:
+        return "tests"
+    return sys.argv[1]
+
+
+def hexval(c: str) -> int:
+    """Value of one hex digit."""
+    v: int = ord(c)
+    if v >= 97:
+        return v - 87
+    if v >= 65:
+        return v - 55
+    return v - 48
+
+
+def from_hex(s: str) -> list[int]:
+    """Bytes of a hex string."""
+    out: list[int] = []
+    i: int = 0
+    while i + 1 < len(s):
+        out.append(hexval(s[i]) * 16 + hexval(s[i + 1]))
+        i += 2
+    return out
+
+
+def to_hex(b: list[int]) -> str:
+    """Lowercase hex of bytes."""
+    digits: str = "0123456789abcdef"
+    out: str = ""
+    for x in b:
+        out += digits[(x >> 4) & 15] + digits[x & 15]
+    return out

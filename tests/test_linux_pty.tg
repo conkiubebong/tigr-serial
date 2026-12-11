@@ -1,0 +1,204 @@
+# tests/test_linux_pty.tg: the Linux adapter on a pseudo terminal pair (no hardware needed).
+# Build with --target linux-x64 and run on Linux (WSL): daomai build tests/test_linux_pty.tg
+# -o test_linux_pty --target linux-x64 --path . --path tests ; ./test_linux_pty
+
+import mem
+import fs
+import sys
+from testkit import Check
+from serial import *
+from serial_linux import *
+
+
+@extern("C", dll="libc.so.6")
+def posix_openpt(flags: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def grantpt(fd: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def unlockpt(fd: i32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def ptsname(fd: i32) -> int:
+    pass
+
+
+@extern("C", dll="libc.so.6")
+def system(command: int) -> i32:
+    pass
+
+
+def c_string(addr: int) -> str:
+    """The text at a C string address."""
+    n: int = 0
+    while mem.read_u8(addr + n) != 0:
+        n += 1
+    buf: list[u8] = []
+    for i in range(n):
+        buf.append(u8(mem.read_u8(addr + i)))
+    buf.append(u8(0))
+    return buf.decode_utf8()
+
+
+def master_write(fd: int, data: list[int]) -> int:
+    """Write bytes to the master side."""
+    buf: int = lx_alloc(len(data) + 1)
+    for i in range(len(data)):
+        mem.write_u8(buf + i, data[i])
+    n: int = lx_write_fd(fd, buf, len(data))
+    lx_free(buf)
+    return n
+
+
+def master_read(fd: int, max_len: int) -> list[int]:
+    """Read what is waiting on the master side (poll, up to 200 ms)."""
+    fds: int = lx_alloc(8)
+    mem.write_i32(fds, fd)
+    mem.write_u16(fds + 4, 1)
+    out: list[int] = []
+    ready: int = int(poll(fds, 1, i32(200)))
+    lx_free(fds)
+    if ready <= 0:
+        return out
+    buf: int = lx_alloc(max_len + 1)
+    n: int = lx_read_fd(fd, buf, max_len)
+    for i in range(n):
+        out.append(mem.read_u8(buf + i))
+    lx_free(buf)
+    return out
+
+
+def stty_has(c: Check, fd_of_port: int, path: str, label: str, want: list[str], absent: list[str]) -> None:
+    """Run `stty -F path -a` and look at its words."""
+    out: str = "/tmp/tigr_serial_stty.txt"
+    ioctl(i32(fd_of_port), IOCTL_TIOCNXCL, 0)  # stty opens the device too: release the exclusive lock
+    cmd: int = lx_cstr("stty -F " + path + " -a > " + out + " 2>&1")
+    system(cmd)
+    lx_free(cmd)
+    text: str = fs.read_text(out)
+    words: list[str] = text.replace("\n", " ").replace(";", " ").split(" ")
+    for w in want:
+        c.ok(label + ": stty shows " + w, w in words or text.find(w) >= 0)
+    for w in absent:
+        c.ok(label + ": stty does not show " + w, w not in words)
+
+
+def main() -> int:
+    c: Check = Check("serial_linux")
+    m: int = int(posix_openpt(i32(O_RDWR | O_NOCTTY)))
+    c.ok("pty master", m >= 0)
+    grantpt(i32(m))
+    unlockpt(i32(m))
+    path: str = c_string(ptsname(i32(m)))
+    c.ok("pty slave name", path.startswith("/dev/pts/"))
+
+    p: LinuxSerial = lx_open(path, serial_mode_8n1(115200))
+    c.ok("open slave", p.is_open() and p.error == SERIAL_E_NONE)
+    if not p.is_open():
+        print(p.cause)
+        return c.done()
+
+    # termios as applied by open: raw, 115200 8N1, no flow control.
+    t: list[u8] = p.get_termios(IOCTL_TCGETS)
+    tl: list[int] = []
+    for b in t:
+        tl.append(int(b))
+    cf: int = serial_get32(tl, TERMIOS_OFF_CFLAG)
+    c.ok("baud code B115200", (cf & T_CBAUD) == serial_baud_code(115200))
+    c.ok("CS8", (cf & T_CSIZE) == T_CS8)
+    c.ok("no parity", (cf & T_PARENB) == 0)
+    c.ok("one stop bit", (cf & T_CSTOPB) == 0)
+    c.ok("no hardware flow control", (cf & T_CRTSCTS) == 0)
+    c.ok("not canonical", (serial_get32(tl, TERMIOS_OFF_LFLAG) & T_ICANON) == 0)
+    stty_has(c, p.fd, path, "115200 8N1", ["115200", "cs8", "-parenb", "-cstopb", "-crtscts", "-icanon", "-echo", "-opost"], ["parenb"])
+
+    # data from the master reaches the slave unchanged (raw mode)
+    sent: list[int] = [0x41, 0x0D, 0x0A, 0x00, 0xFF, 0x7F, 0x03, 0x1A]
+    c.ok("master write", master_write(m, sent) == len(sent))
+    p.set_read_timeout(1000)
+    r: SerialRead = p.read(64)
+    c.ok("slave read no error", r.error == SERIAL_E_NONE)
+    c.ok("slave read bytes", r.data == sent)
+
+    # data from the slave reaches the master
+    w: SerialRead = p.write_all([1, 2, 3, 4, 5, 250])
+    c.ok("slave write", w.n == 6 and w.error == SERIAL_E_NONE)
+    c.ok("master read", master_read(m, 64) == [1, 2, 3, 4, 5, 250])
+
+    # timeouts: 0 returns at once, 100 ms waits about that long, then both give an empty result
+    p.set_read_timeout(0)
+    r0: SerialRead = p.read(8)
+    c.ok("timeout 0 returns empty", r0.n == 0 and r0.error == SERIAL_E_NONE)
+    p.set_read_timeout(120)
+    r1: SerialRead = p.read(8)
+    c.ok("timeout 120 returns empty", r1.n == 0 and r1.error == SERIAL_E_NONE)
+    c.ok("bad timeout", p.set_read_timeout(-5) == SERIAL_E_INVALID_TIMEOUT)
+
+    # set_mode: 9600 7E2 is refused (two stop bits fine, 7E2 valid); 1.5 stop bits is invalid
+    m2: SerialMode = SerialMode(9600, 7, SERIAL_PARITY_EVEN, SERIAL_STOP_2)
+    c.ok("set_mode 9600 7E2", p.set_mode(m2) == SERIAL_E_NONE)
+    # a pty slave keeps CS8 and no parity whatever is asked (pty_set_termios), so only the speed and the stop bits show
+    stty_has(c, p.fd, path, "9600 7E2", ["9600", "cstopb"], [])
+    c.ok("1.5 stop bits invalid", p.set_mode(SerialMode(9600, 8, SERIAL_PARITY_NONE, SERIAL_STOP_1_5)) == SERIAL_E_INVALID_STOP_BITS)
+    c.ok("9 data bits invalid", p.set_mode(SerialMode(9600, 9, SERIAL_PARITY_NONE, SERIAL_STOP_1)) == SERIAL_E_INVALID_DATA_BITS)
+    c.ok("parity 7 invalid", p.set_mode(SerialMode(9600, 8, 7, SERIAL_STOP_1)) == SERIAL_E_INVALID_PARITY)
+    c.ok("mark parity", p.set_mode(SerialMode(19200, 8, SERIAL_PARITY_MARK, SERIAL_STOP_1)) == SERIAL_E_NONE)
+    stty_has(c, p.fd, path, "19200 mark", ["19200"], [])
+
+    # special baud rate through termios2
+    c.ok("special baud 250000", p.set_mode(SerialMode(250000, 8, SERIAL_PARITY_NONE, SERIAL_STOP_1)) == SERIAL_E_NONE)
+    t2: list[u8] = p.get_termios(IOCTL_TCGETS2)
+    t2l: list[int] = []
+    for b in t2:
+        t2l.append(int(b))
+    c.ok("termios2 BOTHER", len(t2l) == TERMIOS_SIZE and (serial_get32(t2l, TERMIOS_OFF_CFLAG) & T_CBAUD) == T_BOTHER)
+    c.ok("termios2 speed", serial_get32(t2l, TERMIOS_OFF_ISPEED) == 250000 and serial_get32(t2l, TERMIOS_OFF_OSPEED) == 250000)
+
+    # buffers, drain, lines, break (a pty may refuse the modem calls: only the calls must not crash)
+    master_write(m, [9, 9, 9])
+    c.ok("reset input", p.reset_input() == SERIAL_E_NONE)
+    p.set_read_timeout(50)
+    c.ok("input was dropped", p.read(8).n == 0)
+    c.ok("reset output", p.reset_output() == SERIAL_E_NONE)
+    c.ok("drain", p.drain() == SERIAL_E_NONE or p.drain() == SERIAL_E_OTHER)
+    p.set_dtr(True)
+    p.set_rts(False)
+    p.modem_status()
+    p.send_break(10)
+
+    # a closed master: the slave read reports closed or empty, never a crash
+    lx_close_fd(m)
+    p.set_read_timeout(100)
+    r3: SerialRead = p.read(8)
+    c.ok("read after master closed does not crash", r3.error == SERIAL_E_NONE or r3.error == SERIAL_E_CLOSED or r3.error == SERIAL_E_OTHER)
+    p.close()
+    c.ok("closed", not p.is_open())
+    r4: SerialRead = p.read(8)
+    c.ok("read on closed port", r4.error == SERIAL_E_CLOSED)
+    p.close()
+
+    # opening problems
+    q: LinuxSerial = lx_open("/dev/tigr-no-such-port", serial_mode_8n1(9600))
+    c.ok("missing device", q.error == SERIAL_E_NOT_FOUND and q.cause.find("os error 2") >= 0)
+    z: LinuxSerial = lx_open("/dev/null", serial_mode_8n1(9600))
+    c.ok("/dev/null is not a tty", z.error == SERIAL_E_INVALID_PORT)
+
+    # listing is read only
+    ports: list[str] = lx_ports_list()
+    c.ok("list runs", len(ports) >= 0)
+    for pp in ports:
+        c.ok("listed names are in /dev", pp.startswith("/dev/"))
+    c.ok("details run", len(lx_detailed_ports()) == len(ports))
+    c.ok("details of a missing port are empty", lx_port_details("/dev/ttyUSB99").name == "")
+    print("ports on this machine: " + str(len(ports)))
+    return c.done()
+
+
+sys.exit(main())

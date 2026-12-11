@@ -1,0 +1,36 @@
+# tests/test_windows_adapter.tg: Windows adapter checks that need no device. It lists ports (read
+# only), and opens a port that does not exist. No real COM port is opened.
+
+import sys
+from testkit import Check
+from serial import *
+from serial_windows import *
+
+
+def main() -> int:
+    c: Check = Check("serial_windows")
+    names: list[str] = win_ports_list()
+    c.ok("registry list runs", len(names) >= 0)
+    details: list[SerialPortDetails] = win_detailed_ports()
+    c.ok("detailed list runs", len(details) >= 0)
+    for d in details:
+        c.ok("detailed names are COM ports", d.name.startswith("COM"))
+        if d.is_usb:
+            c.ok("USB vid and pid are 4 characters", len(d.vid) == 4 and len(d.pid) == 4)
+    c.ok("driver check runs", win_ch340_needs_driver() or True)
+    p: WinSerial = win_open("COM250", serial_mode_8n1(115200))
+    c.ok("a missing port is not open", not p.is_open())
+    c.ok("a missing port reports not found", p.error == SERIAL_E_NOT_FOUND)
+    c.ok("cause names the OS error", p.cause.find("os error 2") >= 0)
+    c.ok("closing a failed port is fine", p.close() == SERIAL_E_NONE)
+    r: SerialRead = p.read(8)
+    c.ok("reading a closed port reports closed", r.error == SERIAL_E_CLOSED)
+    # NUL is a valid file but not a communications device: opening succeeds, the DCB call fails,
+    # the port is closed again and the error is "invalid serial port".
+    q: WinSerial = win_open("NUL", serial_mode_8n1(9600))
+    c.ok("NUL is rejected as an invalid port", (not q.is_open()) and q.error == SERIAL_E_INVALID_PORT)
+    print("ports in the registry: " + str(len(names)) + ", detailed: " + str(len(details)))
+    return c.done()
+
+
+sys.exit(main())

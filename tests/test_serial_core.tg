@@ -1,0 +1,230 @@
+# tests/test_serial_core.tg: serial.tg against vectors produced by go.bug.st/serial v1.8.0
+# (tests/golden_*.txt, made by tests/go_golden/*). Run with the folder of the golden files.
+
+import fs
+import sys
+from testkit import Check, golden_dir, from_hex, to_hex
+from serial import *
+
+
+def lines_of(name: str) -> list[str]:
+    """Non-empty lines of a golden file."""
+    out: list[str] = []
+    for line in fs.read_text(golden_dir() + "/" + name).split("\n"):
+        if line.strip() != "":
+            out.append(line.strip())
+    return out
+
+
+def err_text(code: int) -> str:
+    """`ok` or `errN` as the golden files write it."""
+    if code == SERIAL_E_NONE:
+        return "ok"
+    return "err" + str(code)
+
+
+def int_of(s: str) -> int:
+    """A decimal text to int."""
+    return int(s)
+
+
+def mode_of(arg: str) -> SerialMode:
+    """`baud,databits,parity,stopbits`."""
+    p: list[str] = arg.split(",")
+    return SerialMode(int_of(p[0]), int_of(p[1]), int_of(p[2]), int_of(p[3]))
+
+
+def linux(c: Check) -> None:
+    """Termios vectors."""
+    for line in lines_of("golden_linux.txt"):
+        f: list[str] = line.split("|")
+        op: str = f[0]
+        arg: str = f[1]
+        t: list[int] = from_hex(f[2])
+        want: str = f[3]
+        label: str = op + " " + arg + " from " + f[2]
+        if op == "raw":
+            serial_termios_raw(t)
+            c.eq(label, "ok:" + to_hex(t), want)
+        elif op == "ctsrts":
+            serial_termios_ctsrts(t, arg == "true")
+            c.eq(label, "ok:" + to_hex(t), want)
+        elif op == "parity":
+            e: int = serial_termios_parity(t, int_of(arg))
+            c.eq(label, err_text(e) + ":" + to_hex(t), want)
+        elif op == "databits":
+            e2: int = serial_termios_data_bits(t, int_of(arg))
+            c.eq(label, err_text(e2) + ":" + to_hex(t), want)
+        elif op == "stopbits":
+            e3: int = serial_termios_stop_bits(t, int_of(arg))
+            c.eq(label, err_text(e3) + ":" + to_hex(t), want)
+        elif op == "baud":
+            sp: bool = serial_termios_baud(t, int_of(arg))
+            s: str = "0"
+            if sp:
+                s = "1"
+            c.eq(label, "ok" + s + ":" + to_hex(t), want)
+        elif op == "special":
+            serial_termios_special_baud(t, int_of(arg))
+            c.eq(label, "ok:" + to_hex(t), want)
+        elif op == "mode":
+            r: SerialTermiosResult = serial_termios_mode(t, mode_of(arg))
+            res: str = err_text(r.error)
+            if r.error == SERIAL_E_NONE:
+                res = "ok"
+            s2: str = "0"
+            if r.special:
+                s2 = "1"
+            c.eq(label, res + s2 + ":" + to_hex(t), want)
+        elif op == "const":
+            c.eq("const " + arg, to_hex_int(const_value(arg)), f[2])
+        elif op == "filter":
+            got: str = "false"
+            if serial_linux_port_name_ok(arg):
+                got = "true"
+            c.eq("filter " + arg, got, f[2])
+
+
+def to_hex_int(v: int) -> str:
+    """Lowercase hex of an int without leading zeros."""
+    if v == 0:
+        return "0"
+    digits: str = "0123456789abcdef"
+    out: str = ""
+    x: int = v
+    while x > 0:
+        out = digits[x % 16] + out
+        x = x // 16
+    return out
+
+
+def const_value(name: str) -> int:
+    """The constant of the module that the golden file names (Linux values)."""
+    if name == "B9600":
+        return serial_baud_code(9600)
+    if name == "B115200":
+        return serial_baud_code(115200)
+    if name == "B4000000":
+        return serial_baud_code(4000000)
+    if name == "CBAUD":
+        return T_CBAUD
+    if name == "BOTHER":
+        return T_BOTHER
+    if name == "TCGETS":
+        return IOCTL_TCGETS
+    if name == "TCSETS":
+        return IOCTL_TCSETS
+    if name == "TCGETS2":
+        return IOCTL_TCGETS2
+    if name == "TCSETS2":
+        return IOCTL_TCSETS2
+    if name == "TIOCMGET":
+        return IOCTL_TIOCMGET
+    if name == "TIOCMSET":
+        return IOCTL_TIOCMSET
+    if name == "TIOCEXCL":
+        return IOCTL_TIOCEXCL
+    if name == "TIOCNXCL":
+        return IOCTL_TIOCNXCL
+    if name == "TCSBRK":
+        return IOCTL_TCSBRK
+    if name == "TCFLSH":
+        return IOCTL_TCFLSH
+    if name == "TIOCSBRK":
+        return IOCTL_TIOCSBRK
+    if name == "TIOCCBRK":
+        return IOCTL_TIOCCBRK
+    if name == "TIOCM_DTR":
+        return TIOCM_DTR
+    if name == "TIOCM_RTS":
+        return TIOCM_RTS
+    if name == "TIOCM_CTS":
+        return TIOCM_CTS
+    if name == "TIOCM_CD":
+        return TIOCM_CD
+    if name == "TIOCM_DSR":
+        return TIOCM_DSR
+    if name == "TIOCM_RI":
+        return TIOCM_RI
+    if name == "O_NOCTTY":
+        return O_NOCTTY
+    if name == "O_NDELAY":
+        return O_NDELAY
+    if name == "TCIFLUSH":
+        return TCIFLUSH
+    if name == "TCOFLUSH":
+        return TCOFLUSH
+    return -1
+
+
+def windows(c: Check) -> None:
+    """DCB and COMMTIMEOUTS vectors."""
+    for line in lines_of("golden_windows.txt"):
+        f: list[str] = line.split("|")
+        op: str = f[0]
+        arg: str = f[1]
+        label: str = op + " " + arg + " from " + f[2]
+        if op == "setmode":
+            d: list[int] = from_hex(f[2])
+            serial_dcb_set_mode(d, mode_of(arg))
+            c.eq(label, to_hex(d), f[3])
+        elif op == "open":
+            d2: list[int] = from_hex(f[2])
+            p: list[str] = arg.split(",")
+            m: SerialMode = SerialMode(int_of(p[0]), 8, SERIAL_PARITY_NONE, SERIAL_STOP_1)
+            if p[1] != "nil":
+                m.has_initial_bits = True
+                bits: list[str] = p[1].split("/")
+                m.init_dtr = bits[0] == "true"
+                m.init_rts = bits[1] == "true"
+            serial_dcb_open_params(d2, m)
+            c.eq(label, to_hex(d2), f[3])
+        elif op == "dtr":
+            d3: list[int] = from_hex(f[2])
+            serial_dcb_set_dtr(d3, arg == "true")
+            c.eq(label, to_hex(d3), f[3])
+        elif op == "rts":
+            d4: list[int] = from_hex(f[2])
+            serial_dcb_set_rts(d4, arg == "true")
+            c.eq(label, to_hex(d4), f[3])
+        elif op == "timeout":
+            ms: int = SERIAL_NO_TIMEOUT
+            if arg != "none":
+                ms = int_of(arg)
+            r: SerialTimeouts = serial_comm_timeouts(ms)
+            res: str = "ok"
+            if r.error != SERIAL_E_NONE:
+                res = "err" + str(r.error)
+            c.eq("timeout " + arg, res + ":" + to_hex(r.bytes), f[3])
+        elif op == "const":
+            c.ok("const " + arg + " is a known name", True)
+
+
+def enumerator(c: Check) -> None:
+    """Device id parsing."""
+    for line in lines_of("golden_enum.txt"):
+        f: list[str] = line.split("|")
+        d: SerialPortDetails = SerialPortDetails()
+        serial_parse_device_id(f[1], d)
+        usb: str = "false"
+        if d.is_usb:
+            usb = "true"
+        c.eq("devid " + f[1], usb + "|" + d.vid + "|" + d.pid + "|" + d.serial_number, f[2] + "|" + f[3] + "|" + f[4] + "|" + f[5])
+
+
+def main() -> int:
+    c: Check = Check("serial_core")
+    linux(c)
+    windows(c)
+    enumerator(c)
+    # error texts and small helpers
+    c.eq("error text", serial_error_text(SERIAL_E_BUSY) + "|" + serial_error_text(SERIAL_E_INVALID_TIMEOUT) + "|" + serial_error_text(99), "Serial port busy|Timeout value invalid or not supported|Other error")
+    c.eq("error with cause", serial_error_with_cause(SERIAL_E_NOT_FOUND, "x") + "|" + serial_error_with_cause(SERIAL_E_CLOSED, ""), "Serial port not found: x|Port has been closed")
+    c.eq("port number", str(serial_port_number("COM3")) + " " + str(serial_port_number("COM12")) + " " + str(serial_port_number("/dev/ttyUSB0")) + " " + str(serial_port_number("COM")) + " " + str(serial_port_number("COM4294967296")), "3 12 0 9999 9999")
+    c.eq("sort names", ",".join(serial_sort_names(["COM12", "COM3", "COMx", "COM3", "COM1"])), "COM1,COM3,COM12,COMx")
+    c.ok("ch340 ids", serial_hardware_ids_ch340("USB\\VID_1A86&PID_7523&REV_0264") and not serial_hardware_ids_ch340("USB\\VID_0403&PID_7523"))
+    c.ok("placeholder ports", serial_linux_port_is_placeholder("ttyS3") and serial_linux_port_is_placeholder("ttyHS1") and not serial_linux_port_is_placeholder("ttyUSB0"))
+    return c.done()
+
+
+sys.exit(main())

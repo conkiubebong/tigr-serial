@@ -1,0 +1,739 @@
+# tigr-serial / serial.tg
+#
+# Serial port settings and the byte level of port configuration, without any I/O. Port of the
+# platform independent parts of go.bug.st/serial v1.8.0 (BSD-3-Clause, see LICENSE-UPSTREAM):
+# the mode (baud rate, data bits, parity, stop bits, initial DTR/RTS), the error codes and
+# messages, the Windows DCB and COMMTIMEOUTS builders, the Linux termios builders, and the port
+# naming rules of its enumerator. The adapters that open ports are `serial_windows` and
+# `serial_linux`; they only apply the bytes built here, so everything in this file is
+# testable (and tested against the Go code) without a device.
+#
+# Bytes are `list[int]` with values 0..255. Windows `DCB` is 28 bytes and `COMMTIMEOUTS` 20
+# bytes (little endian). The Linux termios buffer is 44 bytes in the layout of golang.org/x/sys
+# `Termios`: c_iflag, c_oflag, c_cflag, c_lflag (u32 each at 0, 4, 8, 12), c_line (u8 at 16),
+# c_cc[19] (17..35), c_ispeed (36), c_ospeed (40). The same buffer serves TCGETS/TCSETS and
+# TCGETS2/TCSETS2 (the kernel reads and writes the first 36 bytes for the old calls).
+
+# ---- mode ----------------------------------------------------------------
+
+SERIAL_PARITY_NONE: int = 0
+SERIAL_PARITY_ODD: int = 1
+SERIAL_PARITY_EVEN: int = 2
+SERIAL_PARITY_MARK: int = 3
+SERIAL_PARITY_SPACE: int = 4
+
+SERIAL_STOP_1: int = 0
+SERIAL_STOP_1_5: int = 1
+SERIAL_STOP_2: int = 2
+
+# Error codes (the `PortErrorCode` values of go.bug.st/serial, in the same order).
+SERIAL_E_NONE: int = -1
+SERIAL_E_BUSY: int = 0
+SERIAL_E_NOT_FOUND: int = 1
+SERIAL_E_INVALID_PORT: int = 2
+SERIAL_E_PERMISSION: int = 3
+SERIAL_E_INVALID_SPEED: int = 4
+SERIAL_E_INVALID_DATA_BITS: int = 5
+SERIAL_E_INVALID_PARITY: int = 6
+SERIAL_E_INVALID_STOP_BITS: int = 7
+SERIAL_E_INVALID_TIMEOUT: int = 8
+SERIAL_E_ENUMERATING: int = 9
+SERIAL_E_CLOSED: int = 10
+SERIAL_E_NOT_IMPLEMENTED: int = 11
+# Added here: a failure the Go package returns as a bare operating system error (message
+# "Other error", the system text goes into `cause`).
+SERIAL_E_OTHER: int = 100
+
+# Read timeout meaning "wait for at least one byte, however long it takes".
+SERIAL_NO_TIMEOUT: int = -1
+
+
+class SerialMode:
+    """Port settings. `baud_rate` 0 means 9600 and `data_bits` 0 means 8. `has_initial_bits`
+    False means DTR and RTS are both on after opening; True uses `init_dtr` and `init_rts`."""
+    baud_rate: int
+    data_bits: int
+    parity: int
+    stop_bits: int
+    has_initial_bits: bool
+    init_dtr: bool
+    init_rts: bool
+
+    def __init__(self, baud_rate: int, data_bits: int, parity: int, stop_bits: int) -> None:
+        self.baud_rate = baud_rate
+        self.data_bits = data_bits
+        self.parity = parity
+        self.stop_bits = stop_bits
+        self.has_initial_bits = False
+        self.init_dtr = True
+        self.init_rts = True
+
+
+def serial_mode_8n1(baud_rate: int) -> SerialMode:
+    """The usual 8 data bits, no parity, one stop bit."""
+    return SerialMode(baud_rate, 8, SERIAL_PARITY_NONE, SERIAL_STOP_1)
+
+
+def serial_error_text(code: int) -> str:
+    """The message of an error code (`PortError.EncodedErrorString` of the Go package)."""
+    if code == SERIAL_E_BUSY:
+        return "Serial port busy"
+    if code == SERIAL_E_NOT_FOUND:
+        return "Serial port not found"
+    if code == SERIAL_E_INVALID_PORT:
+        return "Invalid serial port"
+    if code == SERIAL_E_PERMISSION:
+        return "Permission denied"
+    if code == SERIAL_E_INVALID_SPEED:
+        return "Port speed invalid or not supported"
+    if code == SERIAL_E_INVALID_DATA_BITS:
+        return "Port data bits invalid or not supported"
+    if code == SERIAL_E_INVALID_PARITY:
+        return "Port parity invalid or not supported"
+    if code == SERIAL_E_INVALID_STOP_BITS:
+        return "Port stop bits invalid or not supported"
+    if code == SERIAL_E_INVALID_TIMEOUT:
+        return "Timeout value invalid or not supported"
+    if code == SERIAL_E_ENUMERATING:
+        return "Could not enumerate serial ports"
+    if code == SERIAL_E_CLOSED:
+        return "Port has been closed"
+    if code == SERIAL_E_NOT_IMPLEMENTED:
+        return "Function not implemented"
+    return "Other error"
+
+
+def serial_error_with_cause(code: int, cause: str) -> str:
+    """`message: cause` like `PortError.Error`, just the message when there is no cause."""
+    if cause == "":
+        return serial_error_text(code)
+    return serial_error_text(code) + ": " + cause
+
+
+class SerialRead:
+    """Result of a read. `n` bytes in `data`; `error` is SERIAL_E_NONE or an error code and
+    `cause` an operating system text for it. `n` 0 without error means the timeout passed."""
+    n: int
+    data: list[int]
+    error: int
+    cause: str
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.data = []
+        self.error = SERIAL_E_NONE
+        self.cause = ""
+
+
+class SerialModemBits:
+    """Modem status lines (inputs of this side)."""
+    cts: bool
+    dsr: bool
+    ri: bool
+    dcd: bool
+
+    def __init__(self, cts: bool, dsr: bool, ri: bool, dcd: bool) -> None:
+        self.cts = cts
+        self.dsr = dsr
+        self.ri = ri
+        self.dcd = dcd
+
+
+# ---- little endian helpers -----------------------------------------------------------
+
+def serial_get32(b: list[int], off: int) -> int:
+    """Unsigned 32-bit value at `off`."""
+    return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+
+
+def serial_put32(b: list[int], off: int, v: int) -> None:
+    """Store the low 32 bits of `v` at `off`."""
+    b[off] = v & 0xFF
+    b[off + 1] = (v >> 8) & 0xFF
+    b[off + 2] = (v >> 16) & 0xFF
+    b[off + 3] = (v >> 24) & 0xFF
+
+
+def serial_clear(v: int, mask: int) -> int:
+    """`v &^ mask` on 32 bits."""
+    return v & (0xFFFFFFFF ^ (mask & 0xFFFFFFFF))
+
+
+def serial_zeros(n: int) -> list[int]:
+    """`n` zero bytes."""
+    out: list[int] = []
+    for i in range(n):
+        out.append(0)
+    return out
+
+
+# ---- Windows: DCB and COMMTIMEOUTS ---------------------------------------------------
+
+DCB_SIZE: int = 28
+DCB_OFF_LENGTH: int = 0
+DCB_OFF_BAUD: int = 4
+DCB_OFF_FLAGS: int = 8
+DCB_OFF_XON_LIM: int = 14
+DCB_OFF_XOFF_LIM: int = 16
+DCB_OFF_BYTE_SIZE: int = 18
+DCB_OFF_PARITY: int = 19
+DCB_OFF_STOP_BITS: int = 20
+DCB_OFF_XON_CHAR: int = 21
+DCB_OFF_XOFF_CHAR: int = 22
+
+DCB_FLAG_OUTX_CTS: int = 0x4
+DCB_FLAG_OUTX_DSR: int = 0x8
+DCB_FLAG_DTR_MASK: int = 0x30
+DCB_FLAG_DTR_ENABLE: int = 0x10
+DCB_FLAG_DSR_SENSITIVITY: int = 0x40
+DCB_FLAG_TX_CONTINUE_ON_XOFF: int = 0x80
+DCB_FLAG_OUTX: int = 0x100
+DCB_FLAG_INX: int = 0x200
+DCB_FLAG_ERROR_CHAR: int = 0x400
+DCB_FLAG_NULL: int = 0x800
+DCB_FLAG_RTS_MASK: int = 0x3000
+DCB_FLAG_RTS_ENABLE: int = 0x1000
+DCB_FLAG_ABORT_ON_ERROR: int = 0x4000
+
+COMMTIMEOUTS_SIZE: int = 20
+COMM_MAX_READ_TOTAL_TIMEOUT: int = 0x7FFFFFFE
+
+
+def serial_dcb_new() -> list[int]:
+    """A zeroed DCB with `DCBlength` set (the Windows call `GetCommState` overwrites the rest)."""
+    d: list[int] = serial_zeros(DCB_SIZE)
+    serial_put32(d, DCB_OFF_LENGTH, DCB_SIZE)
+    return d
+
+
+def serial_dcb_set_mode(dcb: list[int], mode: SerialMode) -> None:
+    """Baud rate, byte size, stop bits and parity of a DCB from the mode (`setModeParams`).
+    Baud 0 is 9600, data bits 0 is 8; a parity or stop bit value outside the table is 0
+    (no parity, one stop bit); a negative baud rate wraps to 32 bits like Go's `uint32()`."""
+    if mode.baud_rate == 0:
+        serial_put32(dcb, DCB_OFF_BAUD, 9600)
+    else:
+        serial_put32(dcb, DCB_OFF_BAUD, mode.baud_rate)
+    if mode.data_bits == 0:
+        dcb[DCB_OFF_BYTE_SIZE] = 8
+    else:
+        dcb[DCB_OFF_BYTE_SIZE] = mode.data_bits & 0xFF
+    sb: int = 0
+    if mode.stop_bits == SERIAL_STOP_1_5:
+        sb = 1
+    elif mode.stop_bits == SERIAL_STOP_2:
+        sb = 2
+    dcb[DCB_OFF_STOP_BITS] = sb
+    par: int = 0
+    if mode.parity >= SERIAL_PARITY_NONE and mode.parity <= SERIAL_PARITY_SPACE:
+        par = mode.parity
+    dcb[DCB_OFF_PARITY] = par
+
+
+def serial_dcb_set_dtr(dcb: list[int], on: bool) -> None:
+    """DTR control: disable handshake bits, enable when `on` (`SetDTR`)."""
+    f: int = serial_clear(serial_get32(dcb, DCB_OFF_FLAGS), DCB_FLAG_DTR_MASK)
+    if on:
+        f = f | DCB_FLAG_DTR_ENABLE
+    serial_put32(dcb, DCB_OFF_FLAGS, f)
+
+
+def serial_dcb_set_rts(dcb: list[int], on: bool) -> None:
+    """RTS control (`SetRTS`)."""
+    f: int = serial_clear(serial_get32(dcb, DCB_OFF_FLAGS), DCB_FLAG_RTS_MASK)
+    if on:
+        f = f | DCB_FLAG_RTS_ENABLE
+    serial_put32(dcb, DCB_OFF_FLAGS, f)
+
+
+def serial_dcb_open_params(dcb: list[int], mode: SerialMode) -> None:
+    """The DCB `nativeOpen` writes after opening: the mode, DTR and RTS from the initial
+    status bits (both on when none given), no hardware or software flow control, no error
+    character, no null stripping, no abort on error, XON/XOFF limits 2048/512 and characters
+    17/19."""
+    serial_dcb_set_mode(dcb, mode)
+    f: int = serial_get32(dcb, DCB_OFF_FLAGS)
+    f = serial_clear(f, DCB_FLAG_DTR_MASK)
+    f = serial_clear(f, DCB_FLAG_RTS_MASK)
+    if not mode.has_initial_bits:
+        f = f | DCB_FLAG_DTR_ENABLE
+        f = f | DCB_FLAG_RTS_ENABLE
+    else:
+        if mode.init_dtr:
+            f = f | DCB_FLAG_DTR_ENABLE
+        if mode.init_rts:
+            f = f | DCB_FLAG_RTS_ENABLE
+    f = serial_clear(f, DCB_FLAG_OUTX_CTS)
+    f = serial_clear(f, DCB_FLAG_OUTX_DSR)
+    f = serial_clear(f, DCB_FLAG_DSR_SENSITIVITY)
+    f = f | DCB_FLAG_TX_CONTINUE_ON_XOFF
+    f = serial_clear(f, DCB_FLAG_INX)
+    f = serial_clear(f, DCB_FLAG_OUTX)
+    f = serial_clear(f, DCB_FLAG_ERROR_CHAR)
+    f = serial_clear(f, DCB_FLAG_NULL)
+    f = serial_clear(f, DCB_FLAG_ABORT_ON_ERROR)
+    serial_put32(dcb, DCB_OFF_FLAGS, f)
+    dcb[DCB_OFF_XON_LIM] = 2048 & 0xFF
+    dcb[DCB_OFF_XON_LIM + 1] = 2048 >> 8
+    dcb[DCB_OFF_XOFF_LIM] = 512 & 0xFF
+    dcb[DCB_OFF_XOFF_LIM + 1] = 512 >> 8
+    dcb[DCB_OFF_XON_CHAR] = 17
+    dcb[DCB_OFF_XOFF_CHAR] = 19
+
+
+class SerialTimeouts:
+    """Result of `serial_comm_timeouts`: `error` is SERIAL_E_NONE or SERIAL_E_INVALID_TIMEOUT;
+    `bytes` is the 20 byte COMMTIMEOUTS."""
+    error: int
+    bytes: list[int]
+
+    def __init__(self) -> None:
+        self.error = SERIAL_E_NONE
+        self.bytes = []
+
+
+def serial_comm_timeouts(timeout_ms: int) -> SerialTimeouts:
+    """COMMTIMEOUTS for a read timeout in milliseconds (`SetReadTimeout`): SERIAL_NO_TIMEOUT
+    waits for at least one byte; 0 returns what is available; larger values wait up to that
+    long for the first byte. The wait is capped at 0x7FFFFFFE ms (a value with the top bit
+    set makes the CH340 driver behave as if the timeout were 0). A negative timeout other
+    than SERIAL_NO_TIMEOUT or one above 0xFFFFFFFE is an error. The read interval and
+    multiplier are 0xFFFFFFFF; write timeouts are 0."""
+    r: SerialTimeouts = SerialTimeouts()
+    b: list[int] = serial_zeros(COMMTIMEOUTS_SIZE)
+    const_ms: int = COMM_MAX_READ_TOTAL_TIMEOUT
+    if timeout_ms != SERIAL_NO_TIMEOUT:
+        if timeout_ms > 0xFFFFFFFE or timeout_ms < 0:
+            r.error = SERIAL_E_INVALID_TIMEOUT
+            const_ms = COMM_MAX_READ_TOTAL_TIMEOUT
+        else:
+            const_ms = timeout_ms
+            if const_ms > COMM_MAX_READ_TOTAL_TIMEOUT:
+                const_ms = COMM_MAX_READ_TOTAL_TIMEOUT
+    serial_put32(b, 0, 0xFFFFFFFF)
+    serial_put32(b, 4, 0xFFFFFFFF)
+    serial_put32(b, 8, const_ms)
+    r.bytes = b
+    return r
+
+
+# ---- Linux: termios ---------------------------------------------------------------------
+
+TERMIOS_SIZE: int = 44
+TERMIOS_OFF_IFLAG: int = 0
+TERMIOS_OFF_OFLAG: int = 4
+TERMIOS_OFF_CFLAG: int = 8
+TERMIOS_OFF_LFLAG: int = 12
+TERMIOS_OFF_LINE: int = 16
+TERMIOS_OFF_CC: int = 17
+TERMIOS_OFF_ISPEED: int = 36
+TERMIOS_OFF_OSPEED: int = 40
+
+# Linux x86-64 values (golden-checked against golang.org/x/sys/unix).
+T_CSIZE: int = 0x30
+T_CS5: int = 0x0
+T_CS6: int = 0x10
+T_CS7: int = 0x20
+T_CS8: int = 0x30
+T_CSTOPB: int = 0x40
+T_CREAD: int = 0x80
+T_PARENB: int = 0x100
+T_PARODD: int = 0x200
+T_CLOCAL: int = 0x800
+T_CMSPAR: int = 0x40000000
+T_CRTSCTS: int = 0x80000000
+T_CBAUD: int = 0x100F
+T_BOTHER: int = 0x1000
+
+T_ISIG: int = 0x1
+T_ICANON: int = 0x2
+T_ECHO: int = 0x8
+T_ECHOE: int = 0x10
+T_ECHOK: int = 0x20
+T_ECHONL: int = 0x40
+T_ECHOCTL: int = 0x200
+T_ECHOPRT: int = 0x400
+T_ECHOKE: int = 0x800
+T_IEXTEN: int = 0x8000
+
+T_IGNBRK: int = 0x1
+T_BRKINT: int = 0x2
+T_IGNPAR: int = 0x4
+T_PARMRK: int = 0x8
+T_INPCK: int = 0x10
+T_ISTRIP: int = 0x20
+T_INLCR: int = 0x40
+T_IGNCR: int = 0x80
+T_ICRNL: int = 0x100
+T_IUCLC: int = 0x200
+T_IXON: int = 0x400
+T_IXANY: int = 0x800
+T_IXOFF: int = 0x1000
+T_OPOST: int = 0x1
+
+T_VTIME: int = 5
+T_VMIN: int = 6
+
+# Requests and bits of ioctl (x86-64).
+IOCTL_TCGETS: int = 0x5401
+IOCTL_TCSETS: int = 0x5402
+IOCTL_TCGETS2: int = 0x802C542A
+IOCTL_TCSETS2: int = 0x402C542B
+IOCTL_TIOCMGET: int = 0x5415
+IOCTL_TIOCMSET: int = 0x5418
+IOCTL_TIOCEXCL: int = 0x540C
+IOCTL_TIOCNXCL: int = 0x540D
+IOCTL_TCSBRK: int = 0x5409
+IOCTL_TCFLSH: int = 0x540B
+IOCTL_TIOCSBRK: int = 0x5427
+IOCTL_TIOCCBRK: int = 0x5428
+TIOCM_DTR: int = 0x2
+TIOCM_RTS: int = 0x4
+TIOCM_CTS: int = 0x20
+TIOCM_CD: int = 0x40
+TIOCM_RI: int = 0x80
+TIOCM_DSR: int = 0x100
+TCIFLUSH: int = 0
+TCOFLUSH: int = 1
+O_NOCTTY: int = 0x100
+O_NDELAY: int = 0x800
+O_RDWR: int = 2
+
+# Standard speeds: (bits per second, termios Bxxx constant).
+BAUD_RATES: list[int] = [50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000]
+BAUD_CODES: list[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x1001, 0x1002, 0x1003, 0x1004, 0x1005, 0x1006, 0x1007, 0x1008, 0x1009, 0x100A, 0x100B, 0x100C, 0x100D, 0x100E, 0x100F]
+
+
+def serial_termios_new() -> list[int]:
+    """A zeroed 44 byte termios buffer."""
+    return serial_zeros(TERMIOS_SIZE)
+
+
+def serial_termios_get(t: list[int], off: int) -> int:
+    """Read a 32-bit field."""
+    return serial_get32(t, off)
+
+
+def serial_termios_set(t: list[int], off: int, v: int) -> None:
+    """Write a 32-bit field."""
+    serial_put32(t, off, v)
+
+
+def serial_termios_raw(t: list[int]) -> None:
+    """Raw mode (`setRawMode`): local line, receiver on; no canonical mode, echo, signals or
+    extended input processing; no software flow control, parity marking, stripping or newline
+    translation; no output processing; reads wait for one byte with no timeout (VMIN 1, VTIME 0)."""
+    c: int = serial_get32(t, TERMIOS_OFF_CFLAG) | T_CREAD | T_CLOCAL
+    serial_put32(t, TERMIOS_OFF_CFLAG, c)
+    l: int = serial_get32(t, TERMIOS_OFF_LFLAG)
+    for m in [T_ICANON, T_ECHO, T_ECHOE, T_ECHOK, T_ECHONL, T_ECHOCTL, T_ECHOPRT, T_ECHOKE, T_ISIG, T_IEXTEN]:
+        l = serial_clear(l, m)
+    serial_put32(t, TERMIOS_OFF_LFLAG, l)
+    i: int = serial_get32(t, TERMIOS_OFF_IFLAG)
+    for m in [T_IXON, T_IXOFF, T_IXANY, T_INPCK, T_IGNPAR, T_PARMRK, T_ISTRIP, T_IGNBRK, T_BRKINT, T_INLCR, T_IGNCR, T_ICRNL, T_IUCLC]:
+        i = serial_clear(i, m)
+    serial_put32(t, TERMIOS_OFF_IFLAG, i)
+    serial_put32(t, TERMIOS_OFF_OFLAG, serial_clear(serial_get32(t, TERMIOS_OFF_OFLAG), T_OPOST))
+    t[TERMIOS_OFF_CC + T_VMIN] = 1
+    t[TERMIOS_OFF_CC + T_VTIME] = 0
+
+
+def serial_termios_ctsrts(t: list[int], enable: bool) -> None:
+    """Hardware (RTS/CTS) flow control on or off."""
+    c: int = serial_get32(t, TERMIOS_OFF_CFLAG)
+    if enable:
+        c = c | T_CRTSCTS
+    else:
+        c = serial_clear(c, T_CRTSCTS)
+    serial_put32(t, TERMIOS_OFF_CFLAG, c)
+
+
+def serial_termios_parity(t: list[int], parity: int) -> int:
+    """Parity bits (`setTermSettingsParity`). Returns SERIAL_E_NONE, or SERIAL_E_INVALID_PARITY
+    for a value outside 0..4 (the buffer is left unchanged then)."""
+    c: int = serial_get32(t, TERMIOS_OFF_CFLAG)
+    i: int = serial_get32(t, TERMIOS_OFF_IFLAG)
+    if parity == SERIAL_PARITY_NONE:
+        c = serial_clear(c, T_PARENB)
+        c = serial_clear(c, T_PARODD)
+        c = serial_clear(c, T_CMSPAR)
+        i = serial_clear(i, T_INPCK)
+    elif parity == SERIAL_PARITY_ODD:
+        c = c | T_PARENB | T_PARODD
+        c = serial_clear(c, T_CMSPAR)
+        i = i | T_INPCK
+    elif parity == SERIAL_PARITY_EVEN:
+        c = c | T_PARENB
+        c = serial_clear(c, T_PARODD)
+        c = serial_clear(c, T_CMSPAR)
+        i = i | T_INPCK
+    elif parity == SERIAL_PARITY_MARK:
+        c = c | T_PARENB | T_PARODD | T_CMSPAR
+        i = i | T_INPCK
+    elif parity == SERIAL_PARITY_SPACE:
+        c = c | T_PARENB | T_CMSPAR
+        c = serial_clear(c, T_PARODD)
+        i = i | T_INPCK
+    else:
+        return SERIAL_E_INVALID_PARITY
+    serial_put32(t, TERMIOS_OFF_CFLAG, c)
+    serial_put32(t, TERMIOS_OFF_IFLAG, i)
+    return SERIAL_E_NONE
+
+
+def serial_termios_data_bits(t: list[int], bits: int) -> int:
+    """Character size (`setTermSettingsDataBits`): 0 means 8; 5, 6, 7 and 8 are valid. Returns
+    SERIAL_E_NONE or SERIAL_E_INVALID_DATA_BITS."""
+    cs: int = -1
+    if bits == 0 or bits == 8:
+        cs = T_CS8
+    elif bits == 5:
+        cs = T_CS5
+    elif bits == 6:
+        cs = T_CS6
+    elif bits == 7:
+        cs = T_CS7
+    if cs < 0:
+        return SERIAL_E_INVALID_DATA_BITS
+    c: int = serial_clear(serial_get32(t, TERMIOS_OFF_CFLAG), T_CSIZE) | cs
+    serial_put32(t, TERMIOS_OFF_CFLAG, c)
+    return SERIAL_E_NONE
+
+
+def serial_termios_stop_bits(t: list[int], stop_bits: int) -> int:
+    """Stop bits (`setTermSettingsStopBits`): one or two; 1.5 and anything else is invalid.
+    Returns SERIAL_E_NONE or SERIAL_E_INVALID_STOP_BITS."""
+    c: int = serial_get32(t, TERMIOS_OFF_CFLAG)
+    if stop_bits == SERIAL_STOP_1:
+        c = serial_clear(c, T_CSTOPB)
+    elif stop_bits == SERIAL_STOP_2:
+        c = c | T_CSTOPB
+    else:
+        return SERIAL_E_INVALID_STOP_BITS
+    serial_put32(t, TERMIOS_OFF_CFLAG, c)
+    return SERIAL_E_NONE
+
+
+def serial_baud_code(baud: int) -> int:
+    """The termios Bxxx constant of a standard speed (0 means 9600), or -1 when the speed is not
+    in the table (it then needs a special, termios2, speed)."""
+    if baud == 0:
+        return 13
+    for i in range(len(BAUD_RATES)):
+        if BAUD_RATES[i] == baud:
+            return BAUD_CODES[i]
+    return -1
+
+
+def serial_termios_baud(t: list[int], baud: int) -> bool:
+    """Speed bits (`setTermSettingsBaudrate`). Returns True when the speed is not a standard one:
+    nothing is changed then and the caller must use `serial_termios_special_baud` after the
+    other settings are applied. A standard speed clears every speed bit, sets the new one and
+    stores it in c_ispeed and c_ospeed."""
+    code: int = serial_baud_code(baud)
+    if code < 0:
+        return True
+    c: int = serial_get32(t, TERMIOS_OFF_CFLAG)
+    for k in BAUD_CODES:
+        c = serial_clear(c, k)
+    c = c | code
+    serial_put32(t, TERMIOS_OFF_CFLAG, c)
+    serial_put32(t, TERMIOS_OFF_ISPEED, code)
+    serial_put32(t, TERMIOS_OFF_OSPEED, code)
+    return False
+
+
+def serial_termios_special_baud(t: list[int], speed: int) -> None:
+    """Arbitrary speed through termios2 (`setSpecialBaudrate`): the CBAUD bits become BOTHER and
+    c_ispeed / c_ospeed hold the speed in bits per second."""
+    c: int = serial_clear(serial_get32(t, TERMIOS_OFF_CFLAG), T_CBAUD) | T_BOTHER
+    serial_put32(t, TERMIOS_OFF_CFLAG, c)
+    serial_put32(t, TERMIOS_OFF_ISPEED, speed)
+    serial_put32(t, TERMIOS_OFF_OSPEED, speed)
+
+
+class SerialTermiosResult:
+    """Result of `serial_termios_mode`: the first error (or SERIAL_E_NONE) and whether a special
+    speed is still to be applied."""
+    error: int
+    special: bool
+
+    def __init__(self) -> None:
+        self.error = SERIAL_E_NONE
+        self.special = False
+
+
+def serial_termios_mode(t: list[int], mode: SerialMode) -> SerialTermiosResult:
+    """Apply a whole mode in the order of `SetMode`: parity, data bits, stop bits, speed. The first
+    error stops the work (earlier changes stay in the buffer)."""
+    r: SerialTermiosResult = SerialTermiosResult()
+    r.error = serial_termios_parity(t, mode.parity)
+    if r.error != SERIAL_E_NONE:
+        return r
+    r.error = serial_termios_data_bits(t, mode.data_bits)
+    if r.error != SERIAL_E_NONE:
+        return r
+    r.error = serial_termios_stop_bits(t, mode.stop_bits)
+    if r.error != SERIAL_E_NONE:
+        return r
+    r.special = serial_termios_baud(t, mode.baud_rate)
+    return r
+
+
+def serial_termios_open(t: list[int]) -> None:
+    """The settings applied right after opening: raw mode and no RTS/CTS flow control."""
+    serial_termios_raw(t)
+    serial_termios_ctsrts(t, False)
+
+
+# ---- port names and details ----------------------------------------------------------------
+
+LINUX_PORT_PREFIXES: list[str] = ["ttyS", "ttyHS", "ttyUSB", "ttyACM", "ttyAMA", "rfcomm", "ttyO", "ttymxc"]
+
+
+def serial_linux_port_name_ok(name: str) -> bool:
+    """The filter of the Linux port list: the name contains one of ttyS, ttyHS, ttyUSB, ttyACM,
+    ttyAMA, rfcomm, ttyO, ttymxc directly followed by a digit (regexp `(...)[0-9]{1,3}` is not
+    anchored, so `xttyS1y` matches too)."""
+    for p in LINUX_PORT_PREFIXES:
+        start: int = 0
+        while True:
+            at: int = name.find(p, start)
+            if at < 0:
+                break
+            nxt: int = at + len(p)
+            if nxt < len(name) and ord(name[nxt]) >= 48 and ord(name[nxt]) <= 57:
+                return True
+            start = at + 1
+    return False
+
+
+def serial_linux_port_is_placeholder(name: str) -> bool:
+    """`ttyS...` and `ttyHS...` entries exist for every possible UART; they count as ports only
+    when opening them works (the list function opens and closes each)."""
+    return name.startswith("ttyS") or name.startswith("ttyHS")
+
+
+class SerialPortDetails:
+    """What the enumerator knows about a port. VID and PID are upper-case hex text (4 digits
+    on Windows) when the port is on USB."""
+    name: str
+    is_usb: bool
+    vid: str
+    pid: str
+    serial_number: str
+    configuration: str
+    manufacturer: str
+    product: str
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.is_usb = False
+        self.vid = ""
+        self.pid = ""
+        self.serial_number = ""
+        self.configuration = ""
+        self.manufacturer = ""
+        self.product = ""
+
+
+def serial_is_word(s: str) -> bool:
+    """True for a non-empty text of letters, digits and underscore (regexp `\\w+`)."""
+    if s == "":
+        return False
+    for ch in s:
+        c: int = ord(ch)
+        ok: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+        if not ok:
+            return False
+    return True
+
+
+def serial_word_prefix(s: str) -> str:
+    """The longest prefix of `\\w` characters."""
+    n: int = 0
+    while n < len(s):
+        c: int = ord(s[n])
+        ok: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+        if not ok:
+            break
+        n += 1
+    return s[0:n]
+
+
+def serial_parse_device_id(device_id: str, d: SerialPortDetails) -> None:
+    """Fill `is_usb`, `vid`, `pid` and `serial_number` from a Windows device instance id (`parseDeviceID`):
+    `USB\\VID_2341&PID_0043\\SERIAL` of the stock USB driver (the serial number counts only when
+    it is the whole rest of the id) or `FTDIBUS\\VID_0403+PID_6001+SERIAL\\0000`. Anything
+    else is left untouched."""
+    n: int = len(device_id)
+    if n >= 3 and device_id[0:3] == "USB":
+        # regexp `VID_(....)&PID_(....)(\\(\w+)$)?`, first match
+        for i in range(0, n - 16):
+            if device_id[i:i + 4] == "VID_" and device_id[i + 8:i + 13] == "&PID_" and "\n" not in device_id[i + 4:i + 8] and "\n" not in device_id[i + 13:i + 17]:
+                d.is_usb = True
+                d.vid = device_id[i + 4:i + 8]
+                d.pid = device_id[i + 13:i + 17]
+                rest: str = device_id[i + 17:]
+                if len(rest) > 1 and rest[0] == "\\" and serial_is_word(rest[1:]):
+                    d.serial_number = rest[1:]
+                return
+        return
+    if n >= 7 and device_id[0:7] == "FTDIBUS":
+        # regexp `VID_(....)\+PID_(....)(\+(\w+))?`
+        for i in range(0, n - 16):
+            if device_id[i:i + 4] == "VID_" and device_id[i + 8:i + 13] == "+PID_" and "\n" not in device_id[i + 4:i + 8] and "\n" not in device_id[i + 13:i + 17]:
+                d.is_usb = True
+                d.vid = device_id[i + 4:i + 8]
+                d.pid = device_id[i + 13:i + 17]
+                rest2: str = device_id[i + 17:]
+                if len(rest2) > 1 and rest2[0] == "+":
+                    w: str = serial_word_prefix(rest2[1:])
+                    if w != "":
+                        d.serial_number = w
+                return
+        return
+
+
+def serial_hardware_ids_ch340(ids_upper: str) -> bool:
+    """True when the (upper case) hardware id list names a CH340 family chip: VID 1A86 with PID
+    7523, 5523, 7522 or E523 (CH340, CH341A, CH340K, CH330)."""
+    for pid in ["PID_7523", "PID_5523", "PID_7522", "PID_E523"]:
+        if ids_upper.find("VID_1A86&" + pid) >= 0:
+            return True
+    return False
+
+
+def serial_port_number(name: str) -> int:
+    """Sort key of a port name: the digits at its end (`COM12` is 12), 9999 when there are none
+    or they do not fit 32 bits. Makes `COM3` sort before `COM12`."""
+    i: int = len(name)
+    while i > 0 and ord(name[i - 1]) >= 48 and ord(name[i - 1]) <= 57:
+        i -= 1
+    digits: str = name[i:]
+    if digits == "" or len(digits) > 10:
+        return 9999
+    v: int = int(digits)
+    if v > 4294967295:
+        return 9999
+    return v
+
+
+def serial_sort_names(names: list[str]) -> list[str]:
+    """Sort port names by (`serial_port_number`, name) and drop repeated names."""
+    out: list[str] = []
+    for n in names:
+        pos: int = len(out)
+        while pos > 0:
+            a: int = serial_port_number(n)
+            b: int = serial_port_number(out[pos - 1])
+            if a < b or (a == b and n < out[pos - 1]):
+                pos -= 1
+            else:
+                break
+        out.insert(pos, n)
+    res: list[str] = []
+    for n in out:
+        if len(res) == 0 or res[len(res) - 1] != n:
+            res.append(n)
+    return res

@@ -1,91 +1,51 @@
 # tigr-serial
 
-Serial port (UART/COM) communication for Windows and Linux. Port of go.bug.st/serial v1.8.0: mode building, baud rate, parity, stop bits, modem lines, port enumeration and platform-specific DCB/termios configuration.
+Serial ports (UART / COM) for Tigr on Windows and Linux: list ports, open one, set baud rate, data bits, parity and stop bits, read with a timeout, write, and control the modem lines. A port of [go.bug.st/serial](https://github.com/bugst/go-serial) v1.8.0.
 
 ## Install
 
-```
+```sh
 daomai install tigr-serial
 ```
 
-## Quick start
+No module dependencies.
+
+## Example (Windows)
 
 ```tigr
-import serial
+import sys
+from serial import serial_mode_8n1, serial_error_with_cause, SerialRead, SERIAL_E_NONE
+from serial_windows import win_open, WinSerial
 
-# 9600 8N1 mode
-mode = serial.serial_mode_8n1(9600)
 
-# build a Windows DCB for the mode
-dcb = serial.serial_dcb_new()
-serial.serial_dcb_open_params(dcb, mode)
+def main() -> int:
+    port: WinSerial = win_open("COM3", serial_mode_8n1(115200))
+    if port.error != SERIAL_E_NONE:
+        print(serial_error_with_cause(port.error, port.cause))
+        return 1
+    port.set_read_timeout(500)          # milliseconds
+    port.write([0x41, 0x54, 0x0D])      # "AT\r"
+    got: SerialRead = port.read(256)    # got.n 0 with no error means the timeout passed
+    print("received " + str(got.n) + " bytes")
+    port.close()
+    return 0
 
-# build Linux termios for the mode
-t = serial.serial_termios_new()
-serial.serial_termios_open(t)
-result = serial.serial_termios_mode(t, mode)
+
+sys.exit(main())
 ```
 
-## API
+On Linux use `serial_linux` (`lx_open`, `LinuxSerial`) and build with `--target linux-x64`.
 
-### `SerialMode`
-Port settings: `baud_rate`, `data_bits`, `parity`, `stop_bits`, `has_initial_bits`, `init_dtr`, `init_rts`.
+## Imports
 
-### `serial_mode_8n1(baud_rate: int) -> SerialMode`
-Create a mode for 8 data bits, no parity, one stop bit.
+| Import | Contents | Documentation |
+| --- | --- | --- |
+| `serial` | Modes, error codes, DCB / COMMTIMEOUTS / termios bytes, port naming. No I/O. | [Modes and errors](serial/docs/modes-and-errors.md), [Configuration bytes](serial/docs/configuration-bytes.md) |
+| `serial_windows` | Windows COM ports: open, read, write, lines, listing | [Using a port](serial/docs/using-ports.md), [Listing ports](serial/docs/listing-ports.md) |
+| `serial_linux` | Linux ttys: the same for `/dev/tty*` | [Using a port](serial/docs/using-ports.md), [Listing ports](serial/docs/listing-ports.md) |
 
-### `SerialRead`
-Result of a read. Fields: `n`, `data`, `error`, `cause`.
-
-### `SerialModemBits`
-Modem status lines: `cts`, `dsr`, `ri`, `dcd`.
-
-### `SerialPortDetails`
-Enumerated port info: `name`, `is_usb`, `vid`, `pid`, `serial_number`, `manufacturer`, `product`.
-
-### `serial_error_text(code: int) -> str`
-Human-readable message for a `SERIAL_E_*` error code.
-
-### `serial_error_with_cause(code: int, cause: str) -> str`
-`"message: cause"` like `PortError.Error`.
-
-### `serial_dcb_new() -> list[int]`
-Zeroed 28-byte Windows DCB with `DCBlength` set.
-
-### `serial_dcb_set_mode(dcb: list[int], mode: SerialMode) -> None`
-Apply baud rate, byte size, stop bits and parity to a DCB.
-
-### `serial_dcb_open_params(dcb: list[int], mode: SerialMode) -> None`
-Full DCB setup after opening: mode, DTR/RTS, no flow control.
-
-### `serial_comm_timeouts(timeout_ms: int) -> SerialTimeouts`
-Build a 20-byte Windows COMMTIMEOUTS structure.
-
-### `serial_termios_new() -> list[int]`
-Zeroed 44-byte Linux termios buffer.
-
-### `serial_termios_open(t: list[int]) -> None`
-Apply raw mode and no RTS/CTS after opening.
-
-### `serial_termios_mode(t: list[int], mode: SerialMode) -> SerialTermiosResult`
-Apply a full mode (parity, data bits, stop bits, speed) to a termios buffer.
-
-### `serial_sort_names(names: list[str]) -> list[str]`
-Sort port names by number and drop duplicates (`COM3` before `COM12`).
-
-### `serial_linux_port_name_ok(name: str) -> bool`
-True for a name that belongs to a real Linux serial device.
-
-### `serial_parse_device_id(device_id: str, d: SerialPortDetails) -> None`
-Fill USB VID/PID/serial from a Windows device instance ID.
-
-## Platform support
-
-| Platform | Status |
-|----------|--------|
-| Windows x64 | ✅ |
-| Linux x64 | ✅ |
-| Android ARM64 | ❌ |
+Start at the [documentation index](serial/docs/README.md). What has and has not been tested on hardware is in [Platforms and troubleshooting](serial/docs/platforms.md).
 
 ## License
-MIT or Apache-2.0 — see LICENSE files.
+
+MIT or Apache-2.0 ([LICENSE-MIT](serial/LICENSE-MIT), [LICENSE-APACHE](serial/LICENSE-APACHE)). The ported code is BSD-3-Clause, see [LICENSE-UPSTREAM](serial/LICENSE-UPSTREAM).

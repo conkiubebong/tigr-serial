@@ -3,12 +3,12 @@
 # Linux adapter: open a tty, configure it with termios, read, write, list ports. Port of
 # go.bug.st/serial v1.8.0 `serial_unix.go`, `serial_linux.go`, `serial_specialbaudrate_linux.go`,
 # `serial_resetbuf_linux_bsd.go` and `enumerator/usb_linux.go` (BSD-3-Clause, see LICENSE-UPSTREAM).
-# The termios bytes come from `serial.tg` (tested against the Go code); this file calls libc.
+# The termios bytes come from `serial/__init__.tg` (tested against the Go code); this file calls libc.
 #
 # Build with `daomai build --target linux-x64`: the program is a dynamically linked ELF that loads
 # libc.so.6, which Tigr FFI uses for every call here. Buffers go to libc as raw addresses
 # from `calloc` (`lx_alloc`): in compiler 0.2.4 the Linux build crashes on a `list[u8]` argument of
-# an extern call and has no `mem.alloc` / `mem.address_of` (see README, "Compiler notes").
+# an extern call and has no `mem.alloc` / `mem.address_of` (see serial/docs/design.md, "Compiler notes").
 #
 # Differences from the Go package: no close-signal pipe (Go wakes blocked readers from other
 # goroutines; a Tigr program has one thread); `read` waits with poll(2) and then read(2) like Go's

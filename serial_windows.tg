@@ -2,7 +2,7 @@
 #
 # Windows adapter: open a COM port, configure it, read and write, list ports. Port of
 # go.bug.st/serial v1.8.0 `serial_windows.go` and `enumerator/usb_windows.go` (BSD-3-Clause, see
-# LICENSE-UPSTREAM). The bytes of DCB and COMMTIMEOUTS come from `serial.tg` (tested against
+# LICENSE-UPSTREAM). The bytes of DCB and COMMTIMEOUTS come from `serial/__init__.tg` (tested against
 # the Go code); this file calls the Win32 API with them.
 #
 # Differences from the Go package: the handle is synchronous (Go uses overlapped I/O to read and
@@ -10,7 +10,7 @@
 # ReadFile for as long as the COMMTIMEOUTS say; the Windows USB hub probing for manufacturer
 # and configuration strings (an opt-in of the Go enumerator) is not ported.
 #
-# Errors: functions return a `SerialRead` / error code from serial.tg plus the Win32 text
+# Errors: functions return a `SerialRead` / error code from serial/__init__.tg plus the Win32 text
 # `... (os error N)`; opening maps ERROR_ACCESS_DENIED to SERIAL_E_BUSY and ERROR_FILE_NOT_FOUND
 # to SERIAL_E_NOT_FOUND like Go.
 

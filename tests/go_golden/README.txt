@@ -1,4 +1,4 @@
-Golden vectors for tigr-serial come from go.bug.st/serial v1.8.0 (BSD-3-Clause).
+Golden vectors for tigr_serial come from go.bug.st/serial v1.8.0 (BSD-3-Clause).
 To regenerate: copy the module (go mod download go.bug.st/serial@v1.8.0) to a scratch folder, then
 
   golden_linux_test.go                 -> <module>/golden_linux_test.go

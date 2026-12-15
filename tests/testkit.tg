@@ -1,4 +1,4 @@
-# tigr-serial tests: a counter and hex helpers.
+# tigr_serial tests: a counter and hex helpers.
 
 import sys
 

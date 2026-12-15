@@ -1,6 +1,10 @@
 {
   "name": "tigr_serial",
   "description": "Serial ports: listing, open, read, write, timeouts, baud and framing on Windows and Linux. Port of go.bug.st/serial.",
+  "summary": "Serial (UART/COM) ports on Windows and Linux: list, open, baud, data bits, parity, stop bits, timeouts, modem lines (port of go.bug.st/serial).",
+  "domain": "system-os",
+  "use_when": "Use it to talk to serial devices such as microcontrollers or modems over COM or tty ports.",
+  "keywords": ["serial", "uart", "com port", "tty", "baud", "rs232", "usb serial", "modem"],
   "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {

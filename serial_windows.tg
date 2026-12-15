@@ -1,4 +1,4 @@
-# tigr-serial / serial_windows.tg
+# tigr_serial / serial_windows.tg
 #
 # Windows adapter: open a COM port, configure it, read and write, list ports. Port of
 # go.bug.st/serial v1.8.0 `serial_windows.go` and `enumerator/usb_windows.go` (BSD-3-Clause, see

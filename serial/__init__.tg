@@ -1,4 +1,4 @@
-# tigr-serial / serial/__init__.tg
+# tigr_serial / serial/__init__.tg
 #
 # Serial port settings and the byte level of port configuration, without any I/O. Port of the
 # platform independent parts of go.bug.st/serial v1.8.0 (BSD-3-Clause, see LICENSE-UPSTREAM):

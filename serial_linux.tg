@@ -1,4 +1,4 @@
-# tigr-serial / serial_linux.tg
+# tigr_serial / serial_linux.tg
 #
 # Linux adapter: open a tty, configure it with termios, read, write, list ports. Port of
 # go.bug.st/serial v1.8.0 `serial_unix.go`, `serial_linux.go`, `serial_specialbaudrate_linux.go`,

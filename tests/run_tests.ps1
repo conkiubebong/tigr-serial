@@ -1,4 +1,4 @@
-# tigr-serial tests.
+# tigr_serial tests.
 #   powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-Wsl DISTRO]
 # Windows: the core vectors (Go golden data) and the Windows adapter checks (read only, no COM port is opened).
 # Linux: the same core vectors built for linux-x64 and the pty test, run in WSL (-Wsl, default Debian);

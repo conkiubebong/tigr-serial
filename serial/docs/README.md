@@ -1,4 +1,4 @@
-# tigr-serial documentation
+# tigr_serial documentation
 
 | Page | Read it to |
 | --- | --- |

@@ -2,7 +2,7 @@
 
 ## Capabilities
 
-Distribution `tigr-serial` installs with `daomai install tigr-serial` and exposes `import serial`, `import serial_windows` and `import serial_linux`. No module dependencies. See the [documentation](docs/README.md).
+Distribution `tigr_serial` installs with `daomai install tigr_serial` and exposes `import serial`, `import serial_windows` and `import serial_linux`. No module dependencies. See the [documentation](docs/README.md).
 
 | Capability | Public API | Verified targets |
 | --- | --- | --- |

@@ -1,11 +1,11 @@
-# tigr-serial
+# tigr_serial
 
 Serial ports (UART / COM) for Tigr on Windows and Linux: list ports, open one, set baud rate, data bits, parity and stop bits, read with a timeout, write, and control the modem lines. A port of [go.bug.st/serial](https://github.com/bugst/go-serial) v1.8.0.
 
 ## Install
 
 ```sh
-daomai install tigr-serial
+daomai install tigr_serial
 ```
 
 No module dependencies.

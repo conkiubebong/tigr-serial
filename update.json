@@ -14,7 +14,7 @@
     "usb serial",
     "modem"
   ],
-  "latest": "v0.2.1",
+  "latest": "v0.2.2",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-serial/releases/download/v0.1.0/tigr-serial-v0.1.0.zip",
@@ -32,6 +32,12 @@
       "url": "https://github.com/conkiubebong/tigr_serial/releases/download/v0.2.1/tigr_serial-v0.2.1.zip",
       "sha256": "dcba5cbb6f5403a15e41673e03288949299fbb2f3d0498bee082a70e44c7a470",
       "date": "2026-12-15",
+      "dependencies": {}
+    },
+    "v0.2.2": {
+      "url": "https://github.com/conkiubebong/tigr_serial/releases/download/v0.2.2/tigr_serial-v0.2.2.zip",
+      "sha256": "862f58a5ade840c8319124c64c9daa64a94586ddf662beaef81d3aa469ebfba0",
+      "date": "2026-12-16",
       "dependencies": {}
     }
   },

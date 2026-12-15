@@ -30,8 +30,9 @@ def CloseHandle(handle: int) -> i32:
     pass
 
 
+# Match the Win32 file module so both bindings can share one import.
 @extern("C", dll="kernel32.dll")
-def ReadFile(handle: int, buffer: list[u8], count: u32, done: list[u32], overlapped: int) -> i32:
+def ReadFile(handle: int, buffer: list[u8], count: u32, done: list[u32], overlapped: int) -> u32:
     pass
 
 
@@ -279,7 +280,7 @@ class WinSerial:
         buf: list[u8] = bytearray(max_len)
         done: list[u32] = [u32(0)]
         while True:
-            if ReadFile(self.handle, buf, u32(max_len), done, 0) == i32(0):
+            if ReadFile(self.handle, buf, u32(max_len), done, 0) == u32(0):
                 r.error = SERIAL_E_OTHER
                 r.cause = win_error_text("read")
                 return r

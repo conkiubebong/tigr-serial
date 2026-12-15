@@ -1,12 +1,18 @@
 {
   "name": "tigr_serial",
   "description": "Serial ports: listing, open, read, write, timeouts, baud and framing on Windows and Linux. Port of go.bug.st/serial.",
-  "latest": "v0.1.0",
+  "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-serial/releases/download/v0.1.0/tigr-serial-v0.1.0.zip",
       "sha256": "f5ef1a9db63973ecde630d5b1cb78d0f3c66f5ba614f755cb2778e21c1d06080",
       "date": "2026-12-12",
+      "dependencies": {}
+    },
+    "v0.2.0": {
+      "url": "https://github.com/conkiubebong/tigr_serial/releases/download/v0.2.0/tigr_serial-v0.2.0.zip",
+      "sha256": "6202ad49e538014958f65f3e28cebfe4a556886fcc12e01f783659033b186073",
+      "date": "2026-12-15",
       "dependencies": {}
     }
   },
@@ -16,7 +22,6 @@
     "serial_linux"
   ],
   "verified_targets": [
-    "windows-x64",
-    "linux-x64"
+    "windows-x64"
   ]
 }

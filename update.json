@@ -4,8 +4,17 @@
   "summary": "Serial (UART/COM) ports on Windows and Linux: list, open, baud, data bits, parity, stop bits, timeouts, modem lines (port of go.bug.st/serial).",
   "domain": "system-os",
   "use_when": "Use it to talk to serial devices such as microcontrollers or modems over COM or tty ports.",
-  "keywords": ["serial", "uart", "com port", "tty", "baud", "rs232", "usb serial", "modem"],
-  "latest": "v0.2.0",
+  "keywords": [
+    "serial",
+    "uart",
+    "com port",
+    "tty",
+    "baud",
+    "rs232",
+    "usb serial",
+    "modem"
+  ],
+  "latest": "v0.2.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-serial/releases/download/v0.1.0/tigr-serial-v0.1.0.zip",
@@ -16,6 +25,12 @@
     "v0.2.0": {
       "url": "https://github.com/conkiubebong/tigr_serial/releases/download/v0.2.0/tigr_serial-v0.2.0.zip",
       "sha256": "6202ad49e538014958f65f3e28cebfe4a556886fcc12e01f783659033b186073",
+      "date": "2026-12-15",
+      "dependencies": {}
+    },
+    "v0.2.1": {
+      "url": "https://github.com/conkiubebong/tigr_serial/releases/download/v0.2.1/tigr_serial-v0.2.1.zip",
+      "sha256": "dcba5cbb6f5403a15e41673e03288949299fbb2f3d0498bee082a70e44c7a470",
       "date": "2026-12-15",
       "dependencies": {}
     }
